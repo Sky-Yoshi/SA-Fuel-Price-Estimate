@@ -267,8 +267,8 @@ function OrchestratorPanel({
           <span className="text-xl">🧠</span>
           <div>
             <p className="font-semibold text-amber-300">Lead Analyst</p>
-            <p className="text-slate-500 text-xs">
-              Claude Opus 4.6 · Adaptive thinking · Synthesising all agent data
+            <p className="text-slate-500 text-xs" id="orchestrator-model-info">
+              Lead Analyst · Synthesising all agent data
             </p>
           </div>
         </div>
@@ -327,9 +327,144 @@ const AGENT_ORDER: AgentId[] = [
   "news",
 ];
 
+// ─── Provider / model config ──────────────────────────────────────────────────
+
+type Provider = "anthropic" | "openai";
+
+interface ModelOption {
+  id: string;
+  label: string;
+  note?: string;
+}
+
+interface ModelGroup {
+  group: string;
+  models: ModelOption[];
+}
+
+const OPENAI_MODEL_GROUPS: ModelGroup[] = [
+  {
+    group: "GPT-5 Series (Latest)",
+    models: [
+      { id: "gpt-5.4", label: "GPT-5.4", note: "Flagship · Mar 2026" },
+      { id: "gpt-5.2", label: "GPT-5.2", note: "Previous frontier" },
+      { id: "gpt-5", label: "GPT-5", note: "Base" },
+    ],
+  },
+  {
+    group: "o-Series Reasoning",
+    models: [
+      { id: "o4-mini", label: "o4-mini", note: "Fast reasoning" },
+      { id: "o3", label: "o3", note: "Advanced reasoning" },
+      { id: "o3-pro", label: "o3-pro", note: "Maximum reasoning" },
+    ],
+  },
+  {
+    group: "GPT-4.1 Series",
+    models: [
+      { id: "gpt-4.1", label: "GPT-4.1", note: "1M context · Best coding" },
+      { id: "gpt-4.1-mini", label: "GPT-4.1 Mini", note: "Fast" },
+      { id: "gpt-4.1-nano", label: "GPT-4.1 Nano", note: "Most affordable" },
+    ],
+  },
+  {
+    group: "GPT-4o Series",
+    models: [
+      { id: "gpt-4o", label: "GPT-4o", note: "Multimodal flagship" },
+      { id: "gpt-4o-mini", label: "GPT-4o Mini", note: "Fast & cheap" },
+    ],
+  },
+];
+
+const DEFAULT_OPENAI_MODEL = "gpt-4o";
+
+// ─── Provider settings bar ────────────────────────────────────────────────────
+
+function ProviderBar({
+  provider,
+  openaiModel,
+  onProviderChange,
+  onModelChange,
+  disabled,
+}: {
+  provider: Provider;
+  openaiModel: string;
+  onProviderChange: (p: Provider) => void;
+  onModelChange: (m: string) => void;
+  disabled: boolean;
+}) {
+  return (
+    <div className="bg-slate-800/50 border-b border-slate-700/60 px-6 py-3">
+      <div className="max-w-7xl mx-auto flex items-center gap-4 flex-wrap">
+        <span className="text-slate-500 text-xs uppercase tracking-wider font-semibold shrink-0">
+          AI Provider
+        </span>
+
+        {/* Provider toggle */}
+        <div className="flex rounded-lg overflow-hidden border border-slate-700 shrink-0">
+          <button
+            onClick={() => onProviderChange("anthropic")}
+            disabled={disabled}
+            className={`px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+              provider === "anthropic"
+                ? "bg-sky-600 text-white"
+                : "bg-slate-800 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            Anthropic
+          </button>
+          <button
+            onClick={() => onProviderChange("openai")}
+            disabled={disabled}
+            className={`px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+              provider === "openai"
+                ? "bg-emerald-600 text-white"
+                : "bg-slate-800 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            OpenAI
+          </button>
+        </div>
+
+        {/* OpenAI model picker */}
+        {provider === "openai" && (
+          <select
+            value={openaiModel}
+            onChange={(e) => onModelChange(e.target.value)}
+            disabled={disabled}
+            className="bg-slate-800 border border-slate-700 text-slate-200 text-sm rounded-lg px-3 py-1.5 disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-1 focus:ring-emerald-500"
+          >
+            {OPENAI_MODEL_GROUPS.map((g) => (
+              <optgroup key={g.group} label={g.group}>
+                {g.models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                    {m.note ? ` — ${m.note}` : ""}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        )}
+
+        {/* Info tag */}
+        <span className="text-xs text-slate-500 ml-auto">
+          {provider === "anthropic"
+            ? "Haiku 4.5 research · Opus 4.6 synthesis · Live web search ✓"
+            : "Uses model training knowledge · No live web search"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ─── Main Dashboard ───────────────────────────────────────────────────────────
+
 type Phase = "idle" | "running" | "done" | "error";
 
 export default function Dashboard() {
+  const [provider, setProvider] = useState<Provider>("anthropic");
+  const [openaiModel, setOpenaiModel] = useState(DEFAULT_OPENAI_MODEL);
   const [phase, setPhase] = useState<Phase>("idle");
   const [agentStatuses, setAgentStatuses] = useState<
     Record<AgentId, AgentStatus>
@@ -437,7 +572,9 @@ export default function Dashboard() {
     setAgentResults({});
 
     try {
-      const response = await fetch("/api/estimate");
+      const params = new URLSearchParams({ provider });
+      if (provider === "openai") params.set("model", openaiModel);
+      const response = await fetch(`/api/estimate?${params}`);
       if (!response.body) throw new Error("No response body from API");
 
       const reader = response.body.getReader();
@@ -467,7 +604,7 @@ export default function Dashboard() {
       setError(err instanceof Error ? err.message : "Connection failed");
       setPhase("error");
     }
-  }, [handleEvent]);
+  }, [handleEvent, provider, openaiModel]);
 
   const fuelOrder: FuelType[] = [
     "petrol_95_coastal",
@@ -490,7 +627,11 @@ export default function Dashboard() {
               <span>⛽</span> SA Fuel Price Estimator
             </h1>
             <p className="text-slate-500 text-xs mt-0.5">
-              Multi-agent AI analysis · Claude Opus 4.6 + Haiku 4.5 ·{" "}
+              Multi-agent AI analysis ·{" "}
+              {provider === "anthropic"
+                ? "Claude Opus 4.6 + Haiku 4.5"
+                : `OpenAI ${openaiModel}`}{" "}
+              ·{" "}
               {new Date().toLocaleDateString("en-ZA", {
                 day: "numeric",
                 month: "long",
@@ -529,6 +670,15 @@ export default function Dashboard() {
 
       {/* ── Market ticker ── */}
       <MarketTicker data={marketData} />
+
+      {/* ── Provider settings ── */}
+      <ProviderBar
+        provider={provider}
+        openaiModel={openaiModel}
+        onProviderChange={setProvider}
+        onModelChange={setOpenaiModel}
+        disabled={phase === "running"}
+      />
 
       <main className="max-w-7xl mx-auto px-6 py-8 space-y-10">
         {/* ── Idle state ── */}
@@ -569,9 +719,12 @@ export default function Dashboard() {
           <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 text-rose-400 text-sm">
             <p className="font-semibold mb-1">Error</p>
             <p className="font-mono text-xs">{error}</p>
-            {error.includes("ANTHROPIC_API_KEY") && (
+            {(error.includes("ANTHROPIC_API_KEY") ||
+              error.includes("OPENAI_API_KEY")) && (
               <p className="mt-2 text-slate-400 text-xs">
-                Add your Anthropic API key to{" "}
+                Add your{" "}
+                {error.includes("OPENAI_API_KEY") ? "OpenAI" : "Anthropic"} API
+                key to{" "}
                 <code className="bg-slate-800 px-1 rounded">.env.local</code> —
                 see <code>.env.example</code> for the variable name.
               </p>
@@ -615,7 +768,9 @@ export default function Dashboard() {
               <span className="text-sky-400">◈</span> Research Agents
               {phase === "running" && (
                 <span className="text-sm font-normal text-slate-500">
-                  — running live web searches…
+                  {provider === "anthropic"
+                    ? "— running live web searches…"
+                    : "— analysing with model knowledge…"}
                 </span>
               )}
             </h2>
@@ -652,7 +807,12 @@ export default function Dashboard() {
       {/* ── Footer ── */}
       <footer className="border-t border-slate-800 px-6 py-6 mt-10">
         <div className="max-w-7xl mx-auto flex flex-wrap justify-between items-center gap-3 text-xs text-slate-600">
-          <span>SA Fuel Price Estimator — powered by Claude Opus 4.6</span>
+          <span>
+            SA Fuel Price Estimator —{" "}
+            {provider === "anthropic"
+              ? "powered by Claude Opus 4.6"
+              : `powered by OpenAI ${openaiModel}`}
+          </span>
           <span>
             Agents: oil price · forex · BFP · taxes &amp; levies · news
           </span>

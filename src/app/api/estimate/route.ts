@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import OpenAI from "openai";
 import {
   AgentId,
   AgentResult,
@@ -8,13 +9,21 @@ import {
   StreamEvent,
 } from "@/lib/types";
 
-// ─── Client ───────────────────────────────────────────────────────────────────
+// ─── Clients ──────────────────────────────────────────────────────────────────
 
-const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+
+function getOpenAIClient() {
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error(
+      "OPENAI_API_KEY is not configured. Add it to .env.local."
+    );
+  }
+  return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+}
 
 // ─── Static data ──────────────────────────────────────────────────────────────
 
-// Approximate current pump prices — agents will verify/update these
 const APPROX_CURRENT: Record<FuelType, number> = {
   petrol_95_coastal: 21.49,
   petrol_95_inland: 22.13,
@@ -128,13 +137,11 @@ function detectImpact(
 }
 
 function parseEstimates(text: string): FuelEstimate[] | null {
-  // Match ```json ... ``` block
   const match = text.match(/```json\s*([\s\S]*?)\s*```/);
   if (!match) return null;
   try {
     const parsed = JSON.parse(match[1]);
     if (!Array.isArray(parsed.estimates)) return null;
-    // Validate each estimate has required fields
     return parsed.estimates.filter(
       (e: Partial<FuelEstimate>) =>
         e.fuelType && e.estimatedPrice && e.estimatedPrice > 0
@@ -144,70 +151,17 @@ function parseEstimates(text: string): FuelEstimate[] | null {
   }
 }
 
-// ─── Research agent runner ────────────────────────────────────────────────────
-
-async function runResearchAgent(
-  agentId: AgentId,
-  send: (event: StreamEvent) => void
-): Promise<AgentResult> {
-  send({ type: "agent_start", agentId });
-
-  let fullText = "";
-  const messages: Anthropic.MessageParam[] = [
-    { role: "user", content: AGENT_PROMPTS[agentId] },
-  ];
-
-  // Loop to handle pause_turn from server-side tool limits
-  let continueLoop = true;
-  while (continueLoop) {
-    const stream = client.messages.stream({
-      model: "claude-haiku-4-5",
-      max_tokens: 1024,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      tools: [{ type: "web_search_20260209", name: "web_search" } as any],
-      messages,
-      system:
-        "You are a specialist research analyst. Use web search to find current, real-time data. Be concise and always include specific numbers. Never make up data — if you cannot find something, say so.",
-    });
-
-    for await (const event of stream) {
-      if (
-        event.type === "content_block_delta" &&
-        event.delta.type === "text_delta"
-      ) {
-        fullText += event.delta.text;
-        send({ type: "agent_text", agentId, text: event.delta.text });
-      }
-    }
-
-    const final = await stream.finalMessage();
-
-    if (final.stop_reason === "pause_turn") {
-      // Server-side tool hit iteration limit — re-send to continue
-      messages.push({ role: "assistant", content: final.content });
-    } else {
-      continueLoop = false;
-    }
-  }
-
-  const result: AgentResult = {
-    agentId,
-    summary: fullText,
-    impact: detectImpact(fullText),
-  };
-
-  send({ type: "agent_done", agentId, result });
-  return result;
+// Whether model uses max_completion_tokens (o-series) vs max_tokens
+function isOSeries(model: string) {
+  return /^o\d/.test(model);
 }
 
-// ─── Orchestrator ─────────────────────────────────────────────────────────────
+// ─── Orchestrator prompt (shared) ─────────────────────────────────────────────
 
-async function runOrchestrator(
+function buildOrchestratorPrompt(
   agentResults: AgentResult[],
-  send: (event: StreamEvent) => void
-): Promise<EstimateResult> {
-  send({ type: "orchestrator_start" });
-
+  nextMonth: string
+): string {
   const agentSummaries = agentResults
     .map(
       (r) =>
@@ -215,9 +169,7 @@ async function runOrchestrator(
     )
     .join("\n\n---\n\n");
 
-  const nextMonth = getNextMonth();
-
-  const prompt = `You are South Africa's lead fuel price analyst.
+  return `You are South Africa's lead fuel price analyst.
 
 Five specialist research agents have gathered current market intelligence. Synthesise their findings to produce accurate fuel price estimates for ${nextMonth}.
 
@@ -301,17 +253,130 @@ Output EXACTLY this JSON block with your completed estimates. Replace ALL zero v
 
 ### 5. Risk Factors
 What could cause the actual price to differ significantly from this estimate?`;
+}
+
+const ORCHESTRATOR_SYSTEM =
+  "You are South Africa's most precise fuel price analyst. You apply the DMRE pricing methodology rigorously. You always output the complete JSON block with all four fuel types filled in with well-reasoned estimates based on the research provided. Never leave placeholder zeros — always calculate real estimates.";
+
+// ─── Anthropic research agent ─────────────────────────────────────────────────
+
+async function runAnthropicResearchAgent(
+  agentId: AgentId,
+  send: (event: StreamEvent) => void
+): Promise<AgentResult> {
+  send({ type: "agent_start", agentId });
+
+  let fullText = "";
+  const messages: Anthropic.MessageParam[] = [
+    { role: "user", content: AGENT_PROMPTS[agentId] },
+  ];
+
+  let continueLoop = true;
+  while (continueLoop) {
+    const stream = anthropic.messages.stream({
+      model: "claude-haiku-4-5",
+      max_tokens: 1024,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      tools: [{ type: "web_search_20260209", name: "web_search" } as any],
+      messages,
+      system:
+        "You are a specialist research analyst. Use web search to find current, real-time data. Be concise and always include specific numbers. Never make up data — if you cannot find something, say so.",
+    });
+
+    for await (const event of stream) {
+      if (
+        event.type === "content_block_delta" &&
+        event.delta.type === "text_delta"
+      ) {
+        fullText += event.delta.text;
+        send({ type: "agent_text", agentId, text: event.delta.text });
+      }
+    }
+
+    const final = await stream.finalMessage();
+    if (final.stop_reason === "pause_turn") {
+      messages.push({ role: "assistant", content: final.content });
+    } else {
+      continueLoop = false;
+    }
+  }
+
+  const result: AgentResult = {
+    agentId,
+    summary: fullText,
+    impact: detectImpact(fullText),
+  };
+  send({ type: "agent_done", agentId, result });
+  return result;
+}
+
+// ─── OpenAI research agent ────────────────────────────────────────────────────
+
+async function runOpenAIResearchAgent(
+  agentId: AgentId,
+  model: string,
+  openai: OpenAI,
+  send: (event: StreamEvent) => void
+): Promise<AgentResult> {
+  send({ type: "agent_start", agentId });
+
+  let fullText = "";
+
+  const params: OpenAI.Chat.ChatCompletionCreateParamsStreaming = {
+    model,
+    stream: true,
+    messages: [
+      {
+        role: "system",
+        content:
+          "You are a specialist research analyst for South African fuel prices. Use your training knowledge to provide the most current data you have. Be concise and always include specific numbers. If you are uncertain about a value, say so and provide a reasonable estimate with context.",
+      },
+      { role: "user", content: AGENT_PROMPTS[agentId] },
+    ],
+    ...(isOSeries(model)
+      ? { max_completion_tokens: 1024 }
+      : { max_tokens: 1024 }),
+  };
+
+  const stream = await openai.chat.completions.create(params);
+
+  for await (const chunk of stream) {
+    const text = chunk.choices[0]?.delta?.content ?? "";
+    if (text) {
+      fullText += text;
+      send({ type: "agent_text", agentId, text });
+    }
+  }
+
+  const result: AgentResult = {
+    agentId,
+    summary: fullText,
+    impact: detectImpact(fullText),
+  };
+  send({ type: "agent_done", agentId, result });
+  return result;
+}
+
+// ─── Anthropic orchestrator ───────────────────────────────────────────────────
+
+async function runAnthropicOrchestrator(
+  agentResults: AgentResult[],
+  send: (event: StreamEvent) => void
+): Promise<EstimateResult> {
+  send({ type: "orchestrator_start" });
+
+  const nextMonth = getNextMonth();
+  const prompt = buildOrchestratorPrompt(agentResults, nextMonth);
 
   let analysisText = "";
   let thinkingText = "";
 
-  const stream = client.messages.stream({
+  const stream = anthropic.messages.stream({
     model: "claude-opus-4-6",
     max_tokens: 4096,
     thinking: { type: "adaptive" },
     messages: [{ role: "user", content: prompt }],
-    system:
-      "You are South Africa's most precise fuel price analyst. You apply the DMRE pricing methodology rigorously. You always output the complete JSON block with all four fuel types filled in with well-reasoned estimates based on the research provided. Never leave placeholder zeros — always calculate real estimates.",
+    system: ORCHESTRATOR_SYSTEM,
   });
 
   for await (const event of stream) {
@@ -326,9 +391,60 @@ What could cause the actual price to differ significantly from this estimate?`;
     }
   }
 
+  return buildEstimateResult(agentResults, analysisText, thinkingText, nextMonth, send);
+}
+
+// ─── OpenAI orchestrator ──────────────────────────────────────────────────────
+
+async function runOpenAIOrchestrator(
+  agentResults: AgentResult[],
+  model: string,
+  openai: OpenAI,
+  send: (event: StreamEvent) => void
+): Promise<EstimateResult> {
+  send({ type: "orchestrator_start" });
+
+  const nextMonth = getNextMonth();
+  const prompt = buildOrchestratorPrompt(agentResults, nextMonth);
+
+  let analysisText = "";
+
+  const params: OpenAI.Chat.ChatCompletionCreateParamsStreaming = {
+    model,
+    stream: true,
+    messages: [
+      { role: "system", content: ORCHESTRATOR_SYSTEM },
+      { role: "user", content: prompt },
+    ],
+    ...(isOSeries(model)
+      ? { max_completion_tokens: 4096 }
+      : { max_tokens: 4096 }),
+  };
+
+  const stream = await openai.chat.completions.create(params);
+
+  for await (const chunk of stream) {
+    const text = chunk.choices[0]?.delta?.content ?? "";
+    if (text) {
+      analysisText += text;
+      send({ type: "orchestrator_text", text });
+    }
+  }
+
+  return buildEstimateResult(agentResults, analysisText, "", nextMonth, send);
+}
+
+// ─── Shared result builder ────────────────────────────────────────────────────
+
+function buildEstimateResult(
+  agentResults: AgentResult[],
+  analysisText: string,
+  thinkingText: string,
+  nextMonth: string,
+  send: (event: StreamEvent) => void
+): EstimateResult {
   const parsedEstimates = parseEstimates(analysisText);
 
-  // Fallback: use approx current prices if parsing fails
   const fallback: FuelEstimate[] = (
     Object.keys(APPROX_CURRENT) as FuelType[]
   ).map((ft) => ({
@@ -355,12 +471,25 @@ What could cause the actual price to differ significantly from this estimate?`;
 
 // ─── Route handler ────────────────────────────────────────────────────────────
 
-export async function GET() {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    return Response.json(
-      { error: "ANTHROPIC_API_KEY is not configured. Add it to .env.local." },
-      { status: 500 }
-    );
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const provider = url.searchParams.get("provider") ?? "anthropic";
+  const model = url.searchParams.get("model") ?? "";
+
+  if (provider === "openai") {
+    if (!process.env.OPENAI_API_KEY) {
+      return Response.json(
+        { error: "OPENAI_API_KEY is not configured. Add it to .env.local." },
+        { status: 500 }
+      );
+    }
+  } else {
+    if (!process.env.ANTHROPIC_API_KEY) {
+      return Response.json(
+        { error: "ANTHROPIC_API_KEY is not configured. Add it to .env.local." },
+        { status: 500 }
+      );
+    }
   }
 
   const encoder = new TextEncoder();
@@ -374,7 +503,6 @@ export async function GET() {
       };
 
       try {
-        const agentResults: AgentResult[] = [];
         const agentOrder: AgentId[] = [
           "oil_price",
           "exchange_rate",
@@ -383,22 +511,30 @@ export async function GET() {
           "news",
         ];
 
-        // Run research agents sequentially so web searches don't conflict
-        for (const agentId of agentOrder) {
-          const result = await runResearchAgent(agentId, send);
-          agentResults.push(result);
-        }
+        const agentResults: AgentResult[] = [];
 
-        // Orchestrator synthesises all agent outputs
-        await runOrchestrator(agentResults, send);
+        if (provider === "openai") {
+          const openaiClient = getOpenAIClient();
+          for (const agentId of agentOrder) {
+            const result = await runOpenAIResearchAgent(
+              agentId,
+              model,
+              openaiClient,
+              send
+            );
+            agentResults.push(result);
+          }
+          await runOpenAIOrchestrator(agentResults, model, openaiClient, send);
+        } else {
+          for (const agentId of agentOrder) {
+            const result = await runAnthropicResearchAgent(agentId, send);
+            agentResults.push(result);
+          }
+          await runAnthropicOrchestrator(agentResults, send);
+        }
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "An unexpected error occurred";
-        const send = (event: StreamEvent) => {
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify(event)}\n\n`)
-          );
-        };
         send({ type: "error", message });
       } finally {
         controller.close();
